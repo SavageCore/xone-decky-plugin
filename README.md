@@ -8,11 +8,11 @@
 
 A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin to install and manage the [xone](https://github.com/dlundqvist/xone) Linux kernel driver for Xbox One and Xbox Series X|S accessories.
 
-xone is a modern replacement for xpad, aiming to be compatible with Microsoft's Game Input Protocol (GIP). Installing xone will disable the xpad kernel driver. If you still use Xbox or Xbox 360 peripherals, this plugin also installs [xpad-noone](https://github.com/forkymcforkface/xpad-noone) as a replacement for xpad.
+xone is a modern replacement for xpad, aiming to be compatible with Microsoft's Game Input Protocol (GIP). The in-tree xpad driver keeps handling Xbox and Xbox 360 peripherals.
 
 ## Features
 
-- **One-click driver installation** - Install the xone and xpad-noone drivers directly from Gaming Mode
+- **One-click driver installation** - Install the xone driver directly from Gaming Mode
 - **Easy uninstallation** - Remove drivers cleanly with a single click
 - **Pairing mode control** - Enable/disable dongle pairing mode without leaving Gaming Mode
 - **SteamOS update detection** - Automatically notifies you when drivers need reinstalling after a system update
@@ -80,7 +80,6 @@ When SteamOS updates, kernel modules are often removed. The plugin will detect t
 ## Credits
 
 - [xone](https://github.com/dlundqvist/xone) - Modern Linux kernel driver for Xbox One and Xbox Series X|S accessories
-- [xpad-noone](https://github.com/forkymcforkface/xpad-noone) - xpad replacement for legacy Xbox/Xbox 360 peripherals
 - [Original install script](https://github.com/SavageCore/xone-steam-deck-installer) - My script this plugin is based on
 - [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) - The plugin framework
 

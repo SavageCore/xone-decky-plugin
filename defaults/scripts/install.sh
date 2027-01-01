@@ -9,10 +9,10 @@ set -e
 XONE_LOCAL_REPO="/home/deck/repos/xone"
 XPAD_NOONE_LOCAL_REPO="/home/deck/repos/xpad-noone"
 XONE_REMOTE_REPO="https://github.com/dlundqvist/xone"
-XPAD_NOONE_REMOTE_REPO="https://github.com/forkymcforkface/xpad-noone"
 XPAD_NOONE_VERSION="1.0"
 
 REQUIRED_PACKAGES=("curl" "wget" "git" "gcc" "cabextract" "dkms" "libisl" "libmpc" "plymouth")
+DISTRO_PACKAGES=("xone-dkms" "xone-dongle-firmware")
 
 # ============================================================================
 # Helper Functions
@@ -32,6 +32,18 @@ log_error() {
 running_kernel_pkg() {
     cat "/usr/lib/modules/$(uname -r)/pkgbase" 2>/dev/null ||
         pacman -Qsq linux-neptune 2>/dev/null | grep -E "^linux-neptune-[0-9]+$" | tail -n 1
+}
+
+# True if xone is built and installed for the *running* kernel. A plain
+# "dkms status xone" also matches builds for other (older) kernels.
+xone_installed() {
+    dkms status -m xone -k "$(uname -r)" 2>/dev/null | grep -q "installed"
+}
+
+# Some distros (e.g. CachyOS) package xone. Prefer that: pacman then updates
+# the driver source together with the kernel, so it keeps building.
+distro_package_available() {
+    pacman -Si "${DISTRO_PACKAGES[@]}" >/dev/null 2>&1
 }
 
 # Check for kernel header mismatch and attempt auto-fix
@@ -216,46 +228,82 @@ setup_xone_repo() {
     fi
 }
 
-# Clone or update xpad-noone repo
-setup_xpad_noone_repo() {
-    log_info "Setting up xpad-noone repository..."
-    
-    if [ -d "$XPAD_NOONE_LOCAL_REPO" ]; then
-        cd "$XPAD_NOONE_LOCAL_REPO"
-        
-        # Check if using old medusalix repo
-        local current_remote
-        current_remote=$(git remote get-url origin 2>/dev/null || echo "")
-        
-        if [ "$current_remote" = "https://github.com/medusalix/xpad-noone" ]; then
-            log_info "Switching to forkymcforkface fork..."
-            # Uninstall old driver first
-            modprobe -r xpad-noone 2>/dev/null || true
-            if dkms status xpad-noone >/dev/null 2>&1; then
-                dkms remove -m xpad-noone -v "$XPAD_NOONE_VERSION" --all 2>/dev/null || true
-                rm -rf "/usr/src/xpad-noone-$XPAD_NOONE_VERSION"
-            fi
-            cd /home/deck/repos
-            rm -rf "$XPAD_NOONE_LOCAL_REPO"
-            rm -f /etc/modules-load.d/xpad-noone.conf
-            git clone "$XPAD_NOONE_REMOTE_REPO" "$XPAD_NOONE_LOCAL_REPO"
-        else
-            # Update existing repo
-            log_info "Updating xpad-noone repository..."
-            git reset --hard >/dev/null 2>&1
-            git pull >/dev/null 2>&1 || true
-        fi
-    else
-        # Clone new
-        log_info "Cloning xpad-noone repository..."
-        mkdir -p /home/deck/repos
-        git clone "$XPAD_NOONE_REMOTE_REPO" "$XPAD_NOONE_LOCAL_REPO"
+# Remove xpad-noone. It is discontinued: xone now coexists with the in-tree
+# xpad driver, which handles Xbox 360 controllers.
+remove_xpad_noone() {
+    if [ -n "$(dkms status xpad-noone 2>/dev/null)" ]; then
+        log_info "Removing discontinued xpad-noone driver..."
+        modprobe -r xpad-noone 2>/dev/null || true
+        dkms remove -m xpad-noone -v "$XPAD_NOONE_VERSION" --all >/dev/null 2>&1 || true
+    fi
+    rm -rf "/usr/src/xpad-noone-$XPAD_NOONE_VERSION" "$XPAD_NOONE_LOCAL_REPO"
+    rm -f /etc/modules-load.d/xpad-noone.conf
+}
+
+# Remove a xone install that was not made by pacman (its files would conflict
+# with the distro packages)
+remove_manual_xone() {
+    if pacman -Qq xone-dkms >/dev/null 2>&1; then
+        return 0
+    fi
+
+    log_info "Removing previous manual xone installation..."
+    local modules version file
+    modules=$(lsmod | grep '^xone_' | cut -d ' ' -f 1 | tr '\n' ' ' || true)
+    if [ -n "$modules" ]; then
+        # shellcheck disable=SC2086
+        modprobe -r -a $modules 2>/dev/null || true
+    fi
+
+    for file in /usr/src/xone-*; do
+        [ -d "$file" ] || continue
+        version=${file#/usr/src/xone-}
+        dkms remove -m xone -v "$version" --all >/dev/null 2>&1 || true
+        rm -rf "$file" "/var/lib/dkms/xone/$version"
+    done
+    rm -f /etc/modprobe.d/xone-blacklist.conf
+
+    for file in /usr/lib/firmware/xone_dongle_*.bin; do
+        [ -e "$file" ] || continue
+        pacman -Qqo "$file" >/dev/null 2>&1 || rm -f "$file"
+    done
+}
+
+# Install xone from the distro's repositories
+install_distro_package() {
+    log_info "Installing xone from the distro repositories..."
+
+    if [ ! -d "/usr/lib/modules/$(uname -r)/build" ]; then
+        log_error "No kernel headers for running kernel $(uname -r). Reboot if the kernel was just updated, otherwise install its headers package."
+        return 1
+    fi
+
+    # Download first, so a failure here leaves the existing driver alone.
+    # No -y: refreshing without a full upgrade is a partial upgrade.
+    if ! pacman -Sw --noconfirm "${DISTRO_PACKAGES[@]}"; then
+        log_error "Failed to download xone. Update the system, then try again."
+        return 1
+    fi
+
+    remove_manual_xone
+
+    # Not --needed: reinstalling makes the DKMS hook rebuild the driver
+    if ! pacman -S --noconfirm "${DISTRO_PACKAGES[@]}"; then
+        log_error "pacman failed to install xone"
+        return 1
+    fi
+
+    # pacman succeeds even if the DKMS build in its hook fails
+    if ! xone_installed; then
+        log_error "xone failed to build for kernel $(uname -r)"
+        cat /var/lib/dkms/xone/*/build/make.log 2>/dev/null || true
+        return 1
     fi
 }
 
 # Install xone driver
 install_xone() {
-    if dkms status xone 2>/dev/null | grep -q "installed"; then
+    if xone_installed; then
         log_info "xone driver already installed"
         return 0
     fi
@@ -265,7 +313,7 @@ install_xone() {
     
     # Run the install script and capture output to check for errors
     local install_output install_exit_code=0
-    install_output=$(./install.sh --release 2>&1) || install_exit_code=$?
+    install_output=$(./install.sh 2>&1) || install_exit_code=$?
 
     # Check for kernel header mismatch error
     if echo "$install_output" | grep -q "Your kernel headers for kernel .* cannot be found"; then
@@ -292,44 +340,6 @@ install_xone() {
     ./install/firmware.sh --skip-disclaimer
 }
 
-# Install xpad-noone driver
-install_xpad_noone() {
-    if dkms status xpad-noone 2>/dev/null | grep -q "installed"; then
-        log_info "xpad-noone driver already installed"
-        return 0
-    fi
-    
-    log_info "Installing xpad-noone driver..."
-    
-    modprobe -r xpad-noone 2>/dev/null || true
-    cp -r "$XPAD_NOONE_LOCAL_REPO" "/usr/src/xpad-noone-$XPAD_NOONE_VERSION"
-    
-    # Run dkms install and capture output to check for errors
-    local dkms_output dkms_exit_code=0
-    dkms_output=$(dkms install -m xpad-noone -v "$XPAD_NOONE_VERSION" 2>&1) || dkms_exit_code=$?
-
-    # Check for kernel header mismatch error
-    if echo "$dkms_output" | grep -q "Your kernel headers for kernel .* cannot be found"; then
-        local mismatch_result=0
-        check_kernel_header_mismatch "$dkms_output" || mismatch_result=$?
-        if [ $mismatch_result -eq 0 ]; then
-            echo "REBOOT_REQUIRED"
-            return 100  # Special code for reboot needed
-        elif [ $mismatch_result -eq 2 ]; then
-            log_error "xpad-noone installation failed - kernel header mismatch could not be fixed"
-            echo "$dkms_output"
-            return 1
-        fi
-    fi
-    
-    # Check if installation failed for other reasons
-    if [ $dkms_exit_code -ne 0 ]; then
-        log_error "xpad-noone installation failed with exit code $dkms_exit_code"
-        echo "$dkms_output"
-        return 1
-    fi
-}
-
 # Load kernel modules
 load_modules() {
     log_info "Loading kernel modules..."
@@ -340,14 +350,6 @@ load_modules() {
         
         # Set up autoload
         echo "xone-dongle" > /etc/modules-load.d/xone-dongle.conf
-    fi
-    
-    # Load xpad-noone
-    if ! lsmod | grep -q xpad_noone; then
-        modprobe xpad-noone || log_error "Failed to load xpad-noone module"
-        
-        # Set up autoload
-        echo "xpad-noone" > /etc/modules-load.d/xpad-noone.conf
     fi
     
     # Remove conflicting xpad.conf if exists
@@ -362,7 +364,15 @@ load_modules() {
 
 main() {
     log_info "Starting xone driver installation..."
-    
+
+    if distro_package_available; then
+        install_distro_package
+        remove_xpad_noone
+        load_modules
+        log_info "Installation completed successfully!"
+        return 0
+    fi
+
     # Save and disable readonly filesystem
     check_readonly_state
     disable_readonly
@@ -382,7 +392,6 @@ main() {
     
     # Set up repositories
     setup_xone_repo
-    setup_xpad_noone_repo
     
     # Install drivers
     install_xone
@@ -396,17 +405,8 @@ main() {
         exit 1
     fi
     
-    install_xpad_noone
-    local xpad_result=$?
-    if [ $xpad_result -eq 100 ]; then
-        log_info "Kernel upgraded, reboot required"
-        echo "REBOOT_REQUIRED"
-        exit 100
-    elif [ $xpad_result -ne 0 ]; then
-        log_error "xpad-noone installation failed"
-        exit 1
-    fi
-    
+    remove_xpad_noone
+
     # Load modules
     load_modules
     
