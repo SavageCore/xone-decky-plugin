@@ -10,10 +10,7 @@ import decky
 
 # Constants
 XONE_LOCAL_REPO = "/home/deck/repos/xone"
-XPAD_NOONE_LOCAL_REPO = "/home/deck/repos/xpad-noone"
 XONE_REMOTE_REPO = "https://github.com/dlundqvist/xone"
-XPAD_NOONE_REMOTE_REPO = "https://github.com/forkymcforkface/xpad-noone"
-XPAD_NOONE_VERSION = "1.0"
 
 REQUIRED_PACKAGES = [
     "curl",
@@ -67,7 +64,7 @@ class Plugin:
     # =========================================================================
 
     async def get_install_status(self) -> dict:
-        """Check if xone and xpad-noone drivers are installed"""
+        """Check if the xone driver is installed for the running kernel"""
         # Read version from plugin.json first - this is unrelated to dkms/driver
         # state and must stay correct even if dkms is missing (e.g. wiped by a
         # SteamOS update), otherwise check_for_updates() sees a fake "0.0.0" and
@@ -85,16 +82,14 @@ class Plugin:
             decky.logger.error(f"Error reading plugin version: {e}")
 
         xone_installed = False
-        xpad_installed = False
         error = None
         try:
             env = get_clean_env()
 
+            # Only look at the running kernel: a build for an older kernel
+            # also shows up as "installed" but can't be loaded.
             xone_result = subprocess.run(
-                ["dkms", "status", "xone"], capture_output=True, text=True, env=env
-            )
-            xpad_result = subprocess.run(
-                ["dkms", "status", "xpad-noone"],
+                ["dkms", "status", "-m", "xone", "-k", os.uname().release],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -104,17 +99,11 @@ class Plugin:
             decky.logger.info(
                 f"dkms status xone: stdout='{xone_result.stdout.strip()}' stderr='{xone_result.stderr.strip()}' rc={xone_result.returncode}"
             )
-            decky.logger.info(
-                f"dkms status xpad-noone: stdout='{xpad_result.stdout.strip()}' stderr='{xpad_result.stderr.strip()}' rc={xpad_result.returncode}"
-            )
 
             # Check for "installed" in the output (more reliable than just checking if non-empty)
             xone_installed = "installed" in xone_result.stdout.lower()
-            xpad_installed = "installed" in xpad_result.stdout.lower()
 
-            decky.logger.info(
-                f"Install status: xone={xone_installed}, xpad={xpad_installed}"
-            )
+            decky.logger.info(f"Install status: xone={xone_installed}")
         except Exception as e:
             # dkms missing (e.g. SteamOS update wiped the rootfs) means the
             # drivers aren't installed - that's a legitimate, expected state,
@@ -124,8 +113,7 @@ class Plugin:
 
         result = {
             "xone_installed": xone_installed,
-            "xpad_installed": xpad_installed,
-            "fully_installed": xone_installed and xpad_installed,
+            "fully_installed": xone_installed,
             "version": version,
         }
         if error:
@@ -385,11 +373,9 @@ class Plugin:
             return {"available": False, "pairing": False, "error": str(e)}
 
     async def _check_kernel_mismatch(self):
-        """Check if the kernel has changed since last install and emit event if so"""
+        """Emit an event if a kernel update left the driver not installed"""
         try:
             status = await self.get_install_status()
-            if not status.get("fully_installed"):
-                return  # Not installed, nothing to check
 
             # Get current kernel version
             current_kernel = subprocess.run(
@@ -400,7 +386,10 @@ class Plugin:
             settings_dir = os.environ.get("DECKY_PLUGIN_SETTINGS_DIR", "/tmp")
             kernel_file = os.path.join(settings_dir, "installed_kernel_version")
 
-            if os.path.exists(kernel_file):
+            if status.get("fully_installed"):
+                # DKMS rebuilt the driver for this kernel, nothing to do
+                await self._save_kernel_version(current_kernel)
+            elif os.path.exists(kernel_file):
                 with open(kernel_file, "r") as f:
                     saved_kernel = f.read().strip()
 
@@ -411,9 +400,6 @@ class Plugin:
                     await decky.emit(
                         "kernel_update_detected", saved_kernel, current_kernel
                     )
-            else:
-                # First run after install, save current kernel
-                await self._save_kernel_version(current_kernel)
 
         except Exception as e:
             decky.logger.error(f"Error checking kernel mismatch: {e}")
@@ -480,7 +466,7 @@ class Plugin:
     # =========================================================================
 
     async def install_drivers(self) -> dict:
-        """Install xone and xpad-noone drivers"""
+        """Install the xone driver"""
         try:
             decky.logger.info("Starting driver installation...")
 
@@ -513,7 +499,8 @@ class Plugin:
                 }
 
             if result.returncode != 0:
-                decky.logger.error(f"Install failed: {result.stderr}")
+                # The actual build/installer output goes to stdout
+                decky.logger.error(f"Install failed: {result.stderr}\n{result.stdout}")
                 return {
                     "success": False,
                     "error": result.stderr or result.stdout or "Installation failed",

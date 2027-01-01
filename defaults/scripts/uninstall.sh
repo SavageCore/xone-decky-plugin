@@ -58,6 +58,12 @@ uninstall_xone() {
         modprobe -r -a $modules 2>/dev/null || true
     fi
     
+    # Installed from the distro's repositories
+    if pacman -Qq xone-dkms >/dev/null 2>&1; then
+        log_info "Removing xone packages..."
+        pacman -R --noconfirm xone-dkms xone-dongle-firmware
+    fi
+
     # Remove via DKMS
     if dkms status xone >/dev/null 2>&1 && [ -n "$(dkms status xone)" ]; then
         log_info "Removing xone from DKMS..."

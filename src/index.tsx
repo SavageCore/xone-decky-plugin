@@ -22,7 +22,6 @@ const getInstallStatus = callable<
 [],
 {
   xone_installed: boolean
-  xpad_installed: boolean
   fully_installed: boolean
   version: string
   error?: string
